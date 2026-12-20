@@ -2,6 +2,7 @@ const assert = require('assert');
 const socketClusterServer = require('socketcluster-server');
 const AGAction = require('socketcluster-server/action');
 const socketClusterClient = require('../');
+const WebSocket = require('ws');
 
 // Add to the global scope like in browser.
 // Simple in-memory localStorage implementation for testing
@@ -83,6 +84,39 @@ function connectionHandler(socket) {
   }
   handlePerformTask();
 };
+
+// A server which can send responses that socketcluster-server never would.
+async function startFakeServer(handleRequest) {
+  let fakeServer = new WebSocket.Server({host: '127.0.0.1', port: 0});
+  let requests = [];
+  let connections = [];
+  fakeServer.on('connection', (socket, request) => {
+    connections.push(request);
+    socket.on('message', (message) => {
+      if (!message.length) return;
+      let packet = JSON.parse(message);
+      requests.push(packet);
+      handleRequest(packet, (response) => {
+        socket.send(JSON.stringify({rid: packet.cid, ...response}));
+      }, socket);
+    });
+  });
+  await new Promise((resolve) => fakeServer.once('listening', resolve));
+  return {
+    port: fakeServer.address().port,
+    requests,
+    connections,
+    clients: fakeServer.clients,
+    close: () => {
+      for (let socket of fakeServer.clients) {
+        socket.terminate();
+      }
+      fakeServer.close();
+    }
+  };
+}
+
+const handshakeStatus = {id: 'fake', pingTimeout: 20000, isAuthenticated: false};
 
 describe('Integration tests', function () {
   before('Show port availability notice', async function () {
@@ -1171,6 +1205,273 @@ describe('Integration tests', function () {
       // A single digit port is valid and must still be accepted.
       let socket = socketClusterClient.create({host: '127.0.0.1:9', autoConnect: false});
       assert.equal(socket.options.host, '127.0.0.1:9');
+    });
+
+    it('Should stay logged out if deauthenticate() is called during the handshake', async function () {
+      global.localStorage.setItem('socketcluster.authToken', validSignedAuthTokenBob);
+      client = socketClusterClient.create(clientOptions);
+      client.subscribe('priv', {waitForAuth: true});
+
+      client.transport.socket.addEventListener('open', () => {
+        // Once the handshake was sent with the token.
+        setImmediate(() => client.deauthenticate());
+      });
+      let connectStatus = await client.listener('connect').once();
+      await wait(100);
+
+      assert.equal(connectStatus.isAuthenticated, false);
+      assert.equal(client.authState, 'unauthenticated');
+      assert.equal(client.signedAuthToken, null);
+      assert.equal(client.getChannelState('priv'), 'pending');
+      assert.equal(global.localStorage.getItem('socketcluster.authToken'), null);
+      assert.equal(Object.values(server.clients)[0].authState, 'unauthenticated');
+    });
+
+    it('Should log out of the server if #removeAuthToken times out before the handshake completes', async function () {
+      let fakeServer = await startFakeServer((packet, respond) => {
+        if (packet.event === '#handshake') {
+          setTimeout(() => respond({data: {...handshakeStatus, isAuthenticated: true}}), 150);
+        }
+      });
+      try {
+        global.localStorage.setItem('socketcluster.authToken', validSignedAuthTokenBob);
+        client = socketClusterClient.create({...clientOptions, port: fakeServer.port});
+        client.ackTimeout = 50;
+        client.transport.socket.addEventListener('open', () => {
+          setImmediate(() => client.deauthenticate());
+        });
+        await client.listener('connect').once();
+        await wait(50);
+        assert.equal(client.authState, 'unauthenticated');
+        assert.deepEqual(fakeServer.requests.map(({event}) => event), ['#handshake', '#removeAuthToken']);
+      } finally {
+        client.disconnect();
+        fakeServer.close();
+      }
+    });
+
+    it('Should stay logged out if deauthenticate() is called while authenticate() is pending', async function () {
+      client = socketClusterClient.create(clientOptions);
+      await client.listener('connect').once();
+
+      let authenticatePromise = client.authenticate(validSignedAuthTokenBob);
+      client.deauthenticate();
+      let authStatus = await authenticatePromise;
+
+      assert.equal(authStatus.isAuthenticated, false);
+      assert.equal(client.authState, 'unauthenticated');
+      assert.equal(global.localStorage.getItem('socketcluster.authToken'), null);
+
+      client.reconnect();
+      let {isAuthenticated} = await client.listener('connect').once();
+      assert.equal(isAuthenticated, false);
+    });
+
+    it('Should allow switching user with deauthenticate() and authenticate() during the handshake', async function () {
+      global.localStorage.setItem('socketcluster.authToken', validSignedAuthTokenBob);
+      client = socketClusterClient.create(clientOptions);
+
+      client.transport.socket.addEventListener('open', () => {
+        setImmediate(() => {
+          client.deauthenticate();
+          client.authenticate(validSignedAuthTokenKate);
+        });
+      });
+      await client.listener('authenticate').once();
+      await wait(50);
+
+      assert.equal(client.authToken.username, 'kate');
+      assert.equal(Object.values(server.clients)[0].authToken.username, 'kate');
+      assert.equal(global.localStorage.getItem('socketcluster.authToken'), validSignedAuthTokenKate);
+    });
+
+    it('Should not become authenticated if the #authenticate response is malformed', async function () {
+      let fakeServer = await startFakeServer((packet, respond) => {
+        respond(packet.event === '#handshake' ? {data: handshakeStatus} : {});
+      });
+      try {
+        client = socketClusterClient.create({...clientOptions, port: fakeServer.port});
+        let authStatus = await client.authenticate(validSignedAuthTokenBob);
+        assert.equal(authStatus.isAuthenticated, false);
+        assert.equal(authStatus.authError.name, 'InvalidMessageError');
+        assert.equal(client.authState, 'unauthenticated');
+        assert.equal(global.localStorage.getItem('socketcluster.authToken'), null);
+      } finally {
+        client.disconnect();
+        fakeServer.close();
+      }
+    });
+
+    it('Should close the socket cleanly if the handshake response is malformed', async function () {
+      let responses = [
+        {error: {name: 'FooError', message: 'foo', statusCode: 1}},
+        {error: {name: 'FooError', message: 'foo', statusCode: 'abc'}},
+        {error: 'foo'},
+        {data: 'foo'}
+      ];
+      for (let response of responses) {
+        let fakeServer = await startFakeServer((packet, respond) => respond(response));
+        try {
+          client = socketClusterClient.create({...clientOptions, port: fakeServer.port, autoReconnect: false});
+          let {code} = await client.listener('connectAbort').once();
+          assert.equal(code, 4003);
+          await wait(50);
+          assert.equal(fakeServer.clients.size, 0);
+        } finally {
+          client.disconnect();
+          fakeServer.close();
+        }
+      }
+    });
+
+    it('Should connect if the pingTimeout sent by the server cannot be converted to a string', async function () {
+      let fakeServer = await startFakeServer((packet, respond) => {
+        respond({data: {...handshakeStatus, pingTimeout: {toString: 1, valueOf: 1}}});
+      });
+      try {
+        client = socketClusterClient.create({...clientOptions, port: fakeServer.port});
+        let [{error}] = await Promise.all([
+          client.listener('error').once(1000),
+          client.listener('connect').once(1000)
+        ]);
+        assert.equal(error.name, 'InvalidMessageError');
+      } finally {
+        client.disconnect();
+        fakeServer.close();
+      }
+    });
+
+    it('Should reject options which would cause the URI to point to a different host', async function () {
+      let invalidOptions = [
+        {hostname: 'trusted.com:443@attacker.com', port: 443},
+        {hostname: 'attacker.com/', port: 443},
+        {hostname: 'attacker.com\\.trusted.com', port: 443},
+        {hostname: 'trusted.com', port: '443@attacker.com'},
+        {hostname: 'trusted.com', port: 443, path: '@attacker.com/'},
+        {hostname: 'trusted.com', port: 443, path: '.attacker.com/'},
+        {host: 'attacker.com\\.trusted.com:443'},
+        {hostname: 'trusted.com', port: 443, protocolScheme: 'wss://attacker.com/'}
+      ];
+      for (let options of invalidOptions) {
+        assert.throws(() => {
+          socketClusterClient.create({...options, autoConnect: false});
+        }, {name: 'InvalidArgumentsError'}, JSON.stringify(options));
+      }
+
+      client = socketClusterClient.create(clientOptions);
+      await client.listener('connect').once();
+      assert.throws(() => {
+        client.connect({host: 'trusted.com:443@attacker.com:443'});
+      }, {name: 'InvalidArgumentsError'});
+      // The existing connection should be unaffected.
+      assert.equal(client.state, 'open');
+      assert.equal(client.options.host, undefined);
+
+      for (let hostname of ['localhost', '[::1]', 'a-b.example.com']) {
+        let validClient = socketClusterClient.create({hostname, port: '8000', autoConnect: false});
+        assert.equal(validClient.uri(), `ws://${hostname}:8000/socketcluster/`);
+      }
+    });
+
+    it('Should use the wsOptions passed to connect()', async function () {
+      let fakeServer = await startFakeServer((packet, respond) => respond({data: handshakeStatus}));
+      try {
+        client = socketClusterClient.create({
+          ...clientOptions,
+          port: fakeServer.port,
+          wsOptions: {headers: {'x-test': 'old'}}
+        });
+        await client.listener('connect').once();
+        client.connect({wsOptions: {headers: {'x-test': 'new'}}});
+        await client.listener('connect').once();
+        client.reconnect();
+        await client.listener('connect').once();
+        assert.deepEqual(fakeServer.connections.map(({headers}) => headers['x-test']), ['old', 'new', 'new']);
+      } finally {
+        client.disconnect();
+        fakeServer.close();
+      }
+    });
+
+    it('Should not reconnect in a tight loop if connections keep closing right after they open', async function () {
+      let fakeServer = await startFakeServer((packet, respond, socket) => {
+        respond({data: handshakeStatus});
+        socket.close(4001);
+      });
+      try {
+        client = socketClusterClient.create({...clientOptions, port: fakeServer.port});
+        await wait(500);
+        // The initial connection and 5 immediate reconnects.
+        assert.equal(fakeServer.connections.length, 6);
+        assert.equal(client.pendingReconnect, true);
+        assert(client.pendingReconnectTimeout >= 10000);
+
+        // Connecting with new options should allow immediate reconnects again.
+        client.connect({query: {foo: 'bar'}});
+        await wait(500);
+        assert(fakeServer.connections.length > 7);
+      } finally {
+        client.disconnect();
+        fakeServer.close();
+      }
+    });
+
+    it('Should apply a new hostname or port passed to connect() if the socket was created with a host', async function () {
+      let cases = [
+        [{hostname: 'b.com'}, 'ws://b.com:8000/socketcluster/', 'b.com:8000'],
+        [{port: 9000}, 'ws://a.com:9000/socketcluster/', 'a.com:9000'],
+        [{hostname: 'b.com', port: 9000}, 'ws://b.com:9000/socketcluster/', 'b.com:9000'],
+        [{hostname: 'b.com', port: undefined}, 'ws://b.com/socketcluster/', 'b.com'],
+        [{host: 'c.com:7000'}, 'ws://c.com:7000/socketcluster/', 'c.com:7000'],
+        [{path: '/foo/'}, 'ws://a.com:8000/foo/', 'a.com:8000']
+      ];
+      for (let [newOptions, expectedURI, expectedHost] of cases) {
+        let socket = socketClusterClient.create({host: 'a.com:8000', secure: false, autoConnect: false});
+        socket.connect(newOptions);
+        socket.disconnect();
+        assert.equal(socket.uri(), expectedURI);
+        assert.equal(socket.authTokenName, `socketcluster.authToken.${expectedHost}`);
+      }
+
+      let ipv6Socket = socketClusterClient.create({host: '[::1]:8000', autoConnect: false});
+      ipv6Socket.connect({port: 9000});
+      ipv6Socket.disconnect();
+      assert.equal(ipv6Socket.uri(), 'ws://[::1]:9000/socketcluster/');
+    });
+
+    it('Should fill in missing autoReconnectOptions passed to connect()', async function () {
+      let cases = [
+        [{autoReconnectOptions: {initialDelay: 50}}, 50],
+        [{autoReconnectOptions: {initialDelay: NaN, multiplier: NaN}}, 10000],
+        [{autoReconnectOptions: null}, 10000],
+        [{autoReconnect: true}, 10000]
+      ];
+      for (let [newOptions, initialDelay] of cases) {
+        client = socketClusterClient.create({
+          ...clientOptions,
+          autoConnect: false,
+          autoReconnect: !newOptions.autoReconnect
+        });
+        client.connect(newOptions);
+        client.disconnect();
+        assert.deepEqual(client.options.autoReconnectOptions, {
+          initialDelay,
+          randomness: 10000,
+          multiplier: 1.5,
+          maxDelay: 60000
+        });
+        client._tryReconnect();
+        client._tryReconnect();
+        assert(client.pendingReconnectTimeout >= initialDelay);
+        client.disconnect();
+      }
+    });
+
+    it('Should scope the auth token name to the socketPath', async function () {
+      let options = {protocolScheme: 'ws+unix', autoConnect: false};
+      let clientA = socketClusterClient.create({...options, socketPath: '/tmp/a.sock'});
+      let clientB = socketClusterClient.create({...options, socketPath: '/tmp/b.sock'});
+      assert.notEqual(clientA.authTokenName, clientB.authTokenName);
     });
   });
 

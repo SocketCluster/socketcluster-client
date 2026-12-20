@@ -24,7 +24,6 @@
     "socketcluster"
   ],
   "dependencies": {
-    "ag-auth": "^2.1.1",
     "ag-channel": "^5.0.0",
     "ag-request": "^1.1.0",
     "async-stream-emitter": "^7.1.1",
@@ -35,7 +34,6 @@
     "sc-formatter": "^4.0.0",
     "stream-demux": "^10.2.1",
     "uuid": "^14.0.2",
-    "vinyl-buffer": "^1.0.1",
     "ws": "^8.23.4"
   },
   "browser": {
